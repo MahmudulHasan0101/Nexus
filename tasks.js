@@ -382,6 +382,7 @@
       await waitFor(sent, 3, 'Claude').catch(() => {});
     }
     if (sent() && draft) replaceWith(draft);
+    else if (draft) { editor().focus(); document.execCommand('insertText', false, `\n\n${draft}`); }
     return sent() ? 'Sent to Claude' : 'Attached to Claude, but it would not send';
   }
 

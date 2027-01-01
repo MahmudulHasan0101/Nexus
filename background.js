@@ -4,13 +4,14 @@ const save = tasks => chrome.storage.local.set({ tasks });
 
 async function openSession(task, tool, fresh) {
   const { sessions = {} } = await chrome.storage.local.get('sessions');
-  const old = fresh ? null : sessions[tool];
+  const old = fresh && tool !== 'flow' ? null : sessions[tool];
   let tabId = old?.tabId, state = null;
   if (tabId) {
     try {
-      await chrome.tabs.get(tabId);
+      const tab = await chrome.tabs.get(tabId);
       await chrome.tabs.update(tabId, { active: true });
-      state = await chrome.tabs.sendMessage(tabId, { type: 'go', host: new URL(URLS[tool]).hostname }).catch(() => null);
+      const left = tool === 'flow' && old.url.includes('/project') && !tab.url?.includes('/project');
+      state = left ? null : await chrome.tabs.sendMessage(tabId, { type: 'go', host: new URL(URLS[tool]).hostname }).catch(() => null);
     } catch { tabId = null; }
   }
   if (state === 'busy') throw new Error('That chat is still working on another task. Run this again when it finishes.');
@@ -78,6 +79,22 @@ async function asData(url) {
 async function step(task) {
   while (task.results.length < task.calls.length) {
     const call = task.calls[task.results.length];
+    if (String(call.tool).toLowerCase() === 'shell') {
+      if (!task.origin || typeof call.command !== 'string' || !call.command.trim()) {
+        task.results.push({ id: call.id, status: 'error', error: 'A shell call needs a "command" and must come from a Claude chat' });
+        continue;
+      }
+      Object.assign(task, { tabId: null, waiting: true, running: false, token: Date.now(), status: `waiting for your approval: ${call.id}` });
+      const { trusted = [] } = await chrome.storage.local.get('trusted');
+      if (call.cwd && trusted.includes(call.cwd) && await isSafe(call.command).catch(() => false)) {
+        Object.assign(task, { running: true, status: `running ${call.id}` });
+        launch(task.key, task.token, call);
+        return;
+      }
+      const win = await chrome.windows.create({ url: `approve.html?key=${task.key}`, type: 'popup', width: 560, height: 520 });
+      task.windowId = win.id;
+      return;
+    }
     try {
       const plain = String(call.tool).toLowerCase().replace(/[^a-z]/g, '').replace(/^google/, '');
       call.tool = { flow: 'flow', gemini: 'gemini', chatgpt: 'chatgpt' }[plain] || call.tool;
@@ -105,7 +122,7 @@ async function step(task) {
   task.status = task.results.every(r => r.status === 'ok') ? 'done' : 'finished with errors';
 }
 
-const block = task => `[~NEXUS~]\n${JSON.stringify({ results: task.results }, null, 2)}\n[~/NEXUS~]`;
+const block = task => `[~NEXUS~]\n${JSON.stringify({ results: task.results }, null, 2).replace(/~\]/g, '\\u007e]')}\n[~/NEXUS~]`;
 
 const clean = s => String(s).replace(/[<>:"/\\|?*~\x00-\x1f]+/g, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 80) || 'file';
 
@@ -169,7 +186,106 @@ async function download(task, id, list = []) {
   return failed.length ? { files, failed } : { files };
 }
 
+importScripts('defaults.js');
+
+// Rules are edited on the Rules page and kept in extension storage. Anything that does not match asks first.
+const SECRET = /env|key|secret|passw|token|cred|cookie|history|wallet|\.pem|\.pfx/i;
+const plainArg = a => /^[A-Za-z0-9_.\/-]+$/.test(a) && (a === '.' || (!a.startsWith('/') && !a.includes('..') && !/(^|\/)\./.test(a)));
+
+async function isSafe(command) {
+  const text = command.trim();
+  if (/[\r\n]/.test(text)) return false;
+  const { rules = DEFAULT_RULES } = await chrome.storage.local.get('rules');
+  const lines = rules.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  if (lines.some(l => l.startsWith('!') && l.length > 1 && text.toLowerCase().includes(l.slice(1).trim().toLowerCase()))) return false;
+  return lines.filter(l => !l.startsWith('!')).some(rule => {
+    if (!rule.endsWith(' *')) return text === rule;
+    const name = rule.slice(0, -2);
+    if (text.toLowerCase() === name.toLowerCase()) return true;
+    if (!text.toLowerCase().startsWith(`${name.toLowerCase()} `) || SECRET.test(text)) return false;
+    return text.slice(name.length).trim().split(/ +/).every(plainArg);
+  });
+}
+
+const active = new Set();
+
+function launch(key, token, call) {
+  active.add(key);
+  runNative(call).then(answer => {
+    active.delete(key);
+    queue = queue.then(() => finishShell(key, token, answer)).catch(console.error);
+  });
+}
+
+function runNative({ command, cwd, timeout }) {
+  return new Promise(resolve => {
+    const port = chrome.runtime.connectNative('com.nexus.shell');
+    port.onMessage.addListener(answer => { resolve(answer); port.disconnect(); });
+    port.onDisconnect.addListener(() => resolve({ error: `Helper not available: ${chrome.runtime.lastError?.message || 'it closed'}` }));
+    port.postMessage({ command, cwd, timeout });
+  });
+}
+
+function skipRest(task, why) {
+  for (const c of task.calls.slice(task.results.length)) task.results.push({ id: c.id, status: 'error', error: why });
+}
+
+async function advance(tasks, task) {
+  Object.assign(task, { waiting: false, running: false });
+  await step(task);
+  await save(tasks);
+  if (!task.tabId && !task.waiting) deliver(task.key);
+}
+
+async function finishShell(key, token, answer) {
+  const tasks = await load();
+  const task = tasks.find(t => t.key === key);
+  if (!task || task.token !== token || !task.running) return;
+  const { id } = task.calls[task.results.length];
+  const ok = answer.code === 0;
+  task.results.push(ok
+    ? { id, status: 'ok', text: answer.output }
+    : { id, status: 'error', error: answer.error || `Exit code ${answer.code}`, text: answer.output });
+  if (!ok) skipRest(task, 'Skipped because an earlier command failed');
+  await advance(tasks, task);
+}
+
+async function approval(msg, sender) {
+  if (!sender.url?.startsWith(chrome.runtime.getURL('approve.html'))) return {};
+  const tasks = await load();
+  const task = tasks.find(t => t.key === msg.key);
+  if (!task?.waiting || task.running) return {};
+  const call = task.calls[task.results.length];
+  if (msg.type === 'pending') return { command: call.command, cwd: call.cwd, timeout: call.timeout, token: task.token };
+  if (msg.token !== task.token) return {};
+  if (!msg.allow) {
+    skipRest(task, 'The user did not allow this command');
+    await advance(tasks, task);
+    return {};
+  }
+  Object.assign(task, { running: true, status: `running ${call.id}` });
+  await save(tasks);
+  const { key, token } = task;
+  if (msg.trust && call.cwd) {
+    const { trusted = [] } = await chrome.storage.local.get('trusted');
+    await chrome.storage.local.set({ trusted: [...new Set([...trusted, call.cwd])] });
+  }
+  launch(key, token, call);
+  return {};
+}
+
+chrome.windows.onRemoved.addListener(id => {
+  queue = queue.then(async () => {
+    const tasks = await load();
+    const task = tasks.find(t => t.windowId === id && t.waiting && !t.running);
+    if (!task) return;
+    skipRest(task, 'The user closed the approval window');
+    await advance(tasks, task);
+  }).catch(console.error);
+});
+
 async function handle(msg, sender) {
+  if (msg.type === 'pending' || msg.type === 'decide') return approval(msg, sender);
   const tasks = await load();
   const mine = tasks.find(t => t.tabId === sender.tab.id);
   let reply = {};
@@ -177,16 +293,17 @@ async function handle(msg, sender) {
     tasks.unshift({ key: Date.now(), calls: msg.calls, name: msg.name, newSession: msg.newSession, origin: msg.url && new URL(msg.url).hostname === 'claude.ai' ? { tabId: sender.tab.id, url: msg.url } : null, results: [], status: 'saved' });
     reply = { key: tasks[0].key };
   } else if (msg.type === 'delete') {
-    tasks.splice(tasks.findIndex(t => t.key === msg.key), 1);
+    const at = tasks.findIndex(t => t.key === msg.key);
+    if (at !== -1) tasks.splice(at, 1);
     await chrome.storage.local.remove([`files:${msg.key}`, `out:${msg.key}`, `attach:${msg.key}`]);
-  } else if (msg.type === 'run') {
+  } else if (msg.type === 'run' && !active.has(msg.key)) {
     const task = tasks.find(t => t.key === msg.key);
     task.results = [];
     delete task.delivery;
     await chrome.storage.local.remove([`files:${task.key}`, `out:${task.key}`, `attach:${task.key}`]);
-    task.tabId = null;
+    Object.assign(task, { tabId: null, waiting: false, running: false });
     await step(task);
-    if (!task.tabId) {
+    if (!task.tabId && !task.waiting) {
       await save(tasks);
       deliver(task.key);
     }
@@ -239,7 +356,7 @@ async function handle(msg, sender) {
     await chrome.storage.local.set({ [out]: made });
     if (msg.error) Object.assign(mine, { tabId: null, status: 'failed' });
     else await step(mine);
-    if (!mine.tabId) {
+    if (!mine.tabId && !mine.waiting) {
       reply = { copy: block(mine) };
       await save(tasks);
       deliver(mine.key);

@@ -1,0 +1,9 @@
+{
+  "name": "com.nexus.shell",
+  "description": "Nexus command helper",
+  "path": "C:\\Users\\mahmu\\Downloads\\nexus-0_0_8\\helper\\run.bat",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://cgojkoecdoehhgcojkkconkggcbldhef/"
+  ]
+}

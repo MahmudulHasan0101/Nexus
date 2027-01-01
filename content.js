@@ -1,5 +1,6 @@
 (() => {
-  const BLOCK = /\[~?NEXUS~?\]([\s\S]*?)\[~?\/NEXUS~?\]/g;
+  // The body may not contain another opening tag, so a stray mention cannot swallow the next request.
+  const BLOCK = /\[~?NEXUS~?\]((?:(?!\[~?NEXUS~?\])[\s\S])*?)\[~?\/NEXUS~?\]/g;
   const MINE = '[data-testid="user-message"], [data-message-author-role="user"], user-query, textarea, [contenteditable="true"]';
 
   function repair(json) {

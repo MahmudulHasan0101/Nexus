@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Nexus",
-  "version": "0.0.1",
+  "version": "0.0.8",
   "action": {
     "default_popup": "popup.html"
   },
@@ -28,7 +28,8 @@
     "downloads",
     "debugger",
     "unlimitedStorage",
-    "offscreen"
+    "offscreen",
+    "nativeMessaging"
   ],
   "background": {
     "service_worker": "background.js"
