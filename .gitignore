@@ -1,2 +1,2 @@
-helper/run.bat
-helper/com.nexus.shell.json
+helper/*.bat
+helper/*.json
